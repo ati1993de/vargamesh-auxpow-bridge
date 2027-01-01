@@ -2,6 +2,9 @@
 import hashlib, json, os, struct, subprocess, sys, tempfile, time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import bridge_validation as validation
+
 BASE=Path("/opt/vargamesh-auxpow-bridge")
 CFG=BASE/"config/pool.env"
 RAW=BASE/"data/vmesh/raw"
@@ -96,9 +99,12 @@ def atomic_json(path, obj):
                 obj,
                 f,
                 sort_keys=True,
-                indent=2
+                indent=2,
+                allow_nan=False
             )
             f.write('\n')
+            f.flush()
+            os.fsync(f.fileno())
 
         os.chmod(tmp, 0o640)
         os.replace(tmp, path)
@@ -323,12 +329,11 @@ def merkle(txids):
 
 
 def get_gbt():
-    g = json.loads(
-        cli(
-            "getblocktemplate",
-            '{"rules":["segwit"]}'
-        )
-    )
+    before = validation.synchronized_chain(cli)
+    g = json.loads(cli("getblocktemplate", '{"rules":["segwit"]}'))
+    after = validation.synchronized_chain(cli)
+    if g.get("previousblockhash") != before.get("bestblockhash") or g.get("previousblockhash") != after.get("bestblockhash") or g.get("height") != before.get("blocks", -1)+1 or g.get("height") != after.get("blocks", -1)+1:
+        raise RuntimeError("VMESH template tip changed during refresh")
 
     required = (
         "height",
@@ -393,6 +398,7 @@ def get_gbt():
             "unexpected nonce range"
         )
 
+    validation.validate_gbt(g)
     return g
 
 
@@ -405,6 +411,11 @@ def split_mining_reward(coinbasevalue):
         raise RuntimeError("VMESH reward too small for mandatory 1% fee")
     return coinbasevalue - fee, fee
 
+
+def check_current_template(g):
+    current = validation.synchronized_chain(cli)
+    if current["bestblockhash"] != g["previousblockhash"] or current["blocks"]+1 != g["height"]:
+        raise RuntimeError("VMESH tip changed before template publication")
 
 def build():
     payout = env().get(
@@ -424,8 +435,9 @@ def build():
         VMESH_DEV_FEE_ADDRESS
     )
 
-    g = get_gbt()
-    reward = int(g["coinbasevalue"])
+    source_gbt = get_gbt()
+    g = validation.fit_gbt(source_gbt)
+    reward = g["coinbasevalue"]
     miner_reward, developer_reward = split_mining_reward(reward)
 
     height = int(
@@ -444,9 +456,7 @@ def build():
     )
 
     script_sig = (
-        push(
-            scriptnum(height)
-        )
+        (bytes([0x50 + height]) if 1 <= height <= 16 else push(scriptnum(height)))
         + aux
         + push(tag)
     )
@@ -606,14 +616,15 @@ def build():
         / (
             f"{height}-"
             f"{g['previousblockhash']}-"
-            f"{int(g['curtime'])}.json"
+            f"{int(g['curtime'])}-"
+            f"{hashlib.sha256(json.dumps(source_gbt,sort_keys=True,separators=(',',':')).encode()).hexdigest()[:16]}.json"
         )
     )
 
     if not raw_path.exists():
         atomic_json(
             raw_path,
-            g
+            source_gbt
         )
 
     obj = {
@@ -713,8 +724,11 @@ def build():
             "submitblock",
 
         "raw_template":
-            str(raw_path)
+            str(raw_path),
+        "excluded_transactions": len(source_gbt["transactions"]) - len(g["transactions"])
     }
+
+    validation.validate_child(obj)
 
     template_path = (
         TEMPLATES
@@ -746,6 +760,7 @@ def build():
                     + key
                 )
 
+        validation.validate_child(old)
         obj = old
 
     else:
@@ -786,6 +801,7 @@ def build():
         "developer_fee_address": VMESH_DEV_FEE_ADDRESS
     }
 
+    check_current_template(g)
     atomic_json(
         STATE / "latest.json",
         state
@@ -856,6 +872,8 @@ def selftest():
     if (template.get("developer_fee_value") !=
             split_mining_reward(int(template["coinbasevalue"]))[1]):
         raise RuntimeError("VMESH developer fee amount mismatch")
+
+    validation.validate_child(template)
 
     print(
         "VMESH TEMPLATE SELFTEST PASS"
