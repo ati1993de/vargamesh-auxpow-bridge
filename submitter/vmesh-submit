@@ -10,6 +10,9 @@ import tempfile
 import time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import bridge_validation as validation
+
 BASE = Path("/opt/vargamesh-auxpow-bridge")
 
 TEMPLATES = BASE / "data/vmesh/templates"
@@ -305,6 +308,27 @@ def build_auxpow(
     )
 
 
+def syncdir(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+def atomic_hex(path, value):
+    fd, tmp = tempfile.mkstemp(prefix=path.name + ".", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(value.hex() + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o640)
+        os.replace(tmp, path)
+        syncdir(path.parent)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
 def atomic_json(path, obj):
     path.parent.mkdir(
         parents=True,
@@ -328,16 +352,16 @@ def atomic_json(path, obj):
                 indent=2
             )
             f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
 
         os.chmod(
             tmp,
             0o640
         )
 
-        os.replace(
-            tmp,
-            path
-        )
+        os.replace(tmp, path)
+        syncdir(path.parent)
 
     except Exception:
         try:
@@ -360,8 +384,17 @@ def rpc(method, *params):
             str(p)
         )
 
+    # Full block hex can exceed Linux per-argument size. The native CLI
+    # explicitly supports reading RPC arguments one line at a time.
+    payload = None
+    if method == "submitblock":
+        if len(params) != 1:
+            raise RuntimeError("submitblock needs exactly one block")
+        cmd = [CLI, f"-conf={CONF}", f"-datadir={DATADIR}", "-stdin", method]
+        payload = str(params[0]) + "\n"
     r = subprocess.run(
         cmd,
+        input=payload,
         text=True,
         capture_output=True,
         timeout=60
@@ -386,9 +419,10 @@ def validate_child_fee(t):
     if fee <= 0 or fee >= total:
         raise RuntimeError("VMESH reward too small for mandatory fee")
 
-    if (t.get("developer_fee_bps") != VMESH_DEV_FEE_BPS
+    if (type(t.get("developer_fee_bps")) is not int or t["developer_fee_bps"] != VMESH_DEV_FEE_BPS
             or t.get("developer_fee_address") != VMESH_DEV_FEE_ADDRESS
-            or t.get("developer_fee_value") != fee
+            or type(t.get("developer_fee_value")) is not int or t["developer_fee_value"] != fee
+            or type(t.get("miner_coinbase_value")) is not int or t["miner_coinbase_value"] != total-fee
             or t.get("developer_fee_scriptPubKey") !=
                 VMESH_DEV_FEE_SCRIPT.hex()):
         raise RuntimeError("VMESH developer fee metadata mismatch")
@@ -435,15 +469,15 @@ def load_template(child_hash):
         )
     )
 
-    if not path.is_file():
+    if not path.is_file() or path.is_symlink():
         raise RuntimeError(
             "immutable child template not found: "
             + str(path)
         )
 
-    t = json.loads(
-        path.read_text()
-    )
+    if path.stat().st_size > 16 * 1024 * 1024:
+        raise RuntimeError("child template file too large")
+    t = json.loads(path.read_text())
 
     if (
         t.get("child_hash")
@@ -472,6 +506,7 @@ def load_template(child_hash):
         )
 
     validate_child_fee(t)
+    validation.validate_child(t)
     return path, t
 
 
@@ -487,11 +522,7 @@ def inspect_candidate(candidate):
         child_hash
     )
 
-    parent_header = bytes.fromhex(
-        candidate[
-            "parent_header"
-        ]
-    )
+    parent_header = validation.hexbytes(candidate["parent_header"],80)
 
     if len(parent_header) != 80:
         raise RuntimeError(
@@ -508,24 +539,18 @@ def inspect_candidate(candidate):
         "parent_hash"
     )
 
-    if (
-        advertised
-        and advertised.lower()
-        != parent_hash
-    ):
+    if advertised is not None and validation.hexbytes(advertised,32).hex() != parent_hash:
         raise RuntimeError(
             "candidate parent_hash mismatch"
         )
 
-    parent_coinbase = bytes.fromhex(
-        candidate[
-            "parent_coinbase"
-        ]
-    )
-
-    tx = parse_tx(
-        parent_coinbase
-    )
+    parent_coinbase = validation.hexbytes(candidate["parent_coinbase"])
+    if not 0 < len(parent_coinbase) <= validation.MAX_PARENT_COINBASE:
+        raise RuntimeError("parent coinbase size outside bridge limits")
+    native_tx, end = validation.tx(parent_coinbase, coinbase=True, money_limit=21_000_000*100_000_000)
+    if end != len(parent_coinbase):
+        raise RuntimeError("parent coinbase trailing data")
+    tx = parse_tx(parent_coinbase)
 
     if len(tx["scripts"]) != 1:
         raise RuntimeError(
@@ -549,9 +574,7 @@ def inspect_candidate(candidate):
             "exactly one merged-mining header"
         )
 
-    if script_sig.count(
-        commitment
-    ) != 1:
+    if script_sig.count(commitment) != 1 or script_sig.find(bytes.fromhex(child_hash)) != script_sig.find(MAGIC) + 4:
         raise RuntimeError(
             "exact VMESH commitment missing"
         )
@@ -568,17 +591,12 @@ def inspect_candidate(candidate):
             "parent_merkle_branch missing"
         )
 
-    parent_branch = [
-        bytes.fromhex(x)
-        for x in branch_json
-    ]
-
-    parent_index = int(
-        candidate.get(
-            "parent_index",
-            0
-        )
-    )
+    if len(branch_json) > validation.MAX_PARENT_BRANCH:
+        raise RuntimeError("parent merkle branch too long")
+    parent_branch = [validation.hexbytes(x, 32) for x in branch_json]
+    parent_index = candidate.get("parent_index", 0)
+    if type(parent_index) is not int or parent_index != 0:
+        raise RuntimeError("parent coinbase index must be zero")
 
     root = merkle(
         tx["txid_internal"],
@@ -595,10 +613,8 @@ def inspect_candidate(candidate):
             "Bitcoin parent merkle branch invalid"
         )
 
-    target = int(
-        t["target"],
-        16
-    )
+    proof = validation.validate_child(t)
+    target = proof["target"]
 
     if target <= 0:
         raise RuntimeError(
@@ -630,11 +646,9 @@ def inspect_candidate(candidate):
         t["tx_vector"]
     )
 
-    full_block = (
-        child_header
-        + auxpow
-        + tx_vector
-    )
+    full_block = (child_header + auxpow + tx_vector)
+    if proof["weight"] + 4*len(auxpow) > validation.MAX_WEIGHT:
+        raise RuntimeError("complete AuxPoW block exceeds weight limit")
 
     return {
         "template_path":
@@ -671,9 +685,9 @@ def process(path, check_only=False):
             "candidate file does not exist"
         )
 
-    candidate = json.loads(
-        candidate_path.read_text()
-    )
+    if candidate_path.stat().st_size > 256 * 1024:
+        raise RuntimeError("candidate file too large")
+    candidate = json.loads(candidate_path.read_text())
 
     info = inspect_candidate(
         candidate
@@ -714,9 +728,9 @@ def process(path, check_only=False):
         )
         return 0
 
-    current_tip = rpc(
-        "getbestblockhash"
-    )
+    chain = validation.synchronized_chain(rpc)
+    current_tip = chain.get("bestblockhash")
+    validation.hexbytes(current_tip,32)
 
     if (
         current_tip.lower()
@@ -764,6 +778,15 @@ def process(path, check_only=False):
 
         return 0
 
+    # Confirm the target belongs to the currently synchronized native tip.
+    # Mempool contents may change, but tip/height/nBits must still match.
+    native_gbt = json.loads(rpc("getblocktemplate", '{"rules":["segwit"]}'))
+    validation.validate_gbt(native_gbt)
+    if native_gbt["previousblockhash"] != current_tip or native_gbt["height"] != t["height"] or native_gbt["height"] != chain["blocks"]+1 or native_gbt["bits"] != t["bits"] or native_gbt["target"] != t["target"] or rpc("getbestblockhash") != current_tip:
+        print("STALE OR NATIVE TARGET CHANGED: not submitting.")
+        atomic_json(SUBMITTED / (t["child_hash"] + "-" + info["parent_hash"] + ".stale.json"), {"time":int(time.time()),"child_hash":t["child_hash"],"parent_hash":info["parent_hash"],"template_prev":t["previousblockhash"],"current_tip":current_tip,"status":"native-template-changed"})
+        return 0
+
     SUBMITTED.mkdir(
         parents=True,
         exist_ok=True
@@ -775,32 +798,17 @@ def process(path, check_only=False):
         + info["parent_hash"]
     )
 
-    (
-        SUBMITTED
-        / (
-            stem
-            + ".auxpow.hex"
-        )
-    ).write_text(
-        info["auxpow"].hex()
-        + "\n"
-    )
+    atomic_hex(SUBMITTED / (stem + ".auxpow.hex"), info["auxpow"])
+    atomic_hex(SUBMITTED / (stem + ".block.hex"), info["full_block"])
 
-    (
-        SUBMITTED
-        / (
-            stem
-            + ".block.hex"
-        )
-    ).write_text(
-        info["full_block"].hex()
-        + "\n"
-    )
-
-    result = rpc(
-        "submitblock",
-        info["full_block"].hex()
-    )
+    # Keep the exact attempted block durable before the RPC. A transport
+    # exception is an unknown outcome, not a rejection or an acceptance.
+    unknown = False
+    try:
+        result = rpc("submitblock", info["full_block"].hex())
+    except (OSError, RuntimeError, subprocess.TimeoutExpired):
+        result = "rpc-outcome-unknown"
+        unknown = True
 
     record = {
         "time":
@@ -818,11 +826,9 @@ def process(path, check_only=False):
         "result":
             result,
 
-        "accepted":
-            result in (
-                "",
-                "null"
-            )
+        "accepted": not unknown and result in ("", "null"),
+        "status": "rpc-unknown" if unknown else ("rpc-accepted" if result in ("", "null") else "rpc-not-accepted"),
+        "canonical_verified": False
     }
 
     atomic_json(
@@ -840,14 +846,10 @@ def process(path, check_only=False):
     )
 
     if record["accepted"]:
-        print(
-            "VMESH BLOCK ACCEPTED"
-        )
+        print("VMESH BLOCK ACCEPTED BY RPC; canonical status not yet verified")
         return 0
 
-    print(
-        "VMESH BLOCK NOT ACCEPTED"
-    )
+    print("VMESH RPC OUTCOME UNKNOWN" if unknown else "VMESH BLOCK NOT ACCEPTED")
 
     return 2
 

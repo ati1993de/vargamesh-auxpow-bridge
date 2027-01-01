@@ -12,6 +12,8 @@ echo "VargaMesh MergePool coordinator started"
 # Bei JEDEM Coordinator-Start darf kein alter latest-State
 # als frisch interpretiert werden.
 rm -f "$STATE"
+trap 'rm -f "$STATE"' 0
+trap 'exit 0' HUP INT TERM
 
 while true
 do

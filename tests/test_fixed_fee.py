@@ -30,7 +30,7 @@ class FeeTests(unittest.TestCase):
                 builder.split_mining_reward(n)
 
     def test_real_serialization_and_tamper(self):
-        old = (builder.CFG, builder.RAW, builder.STATE, builder.TEMPLATES, builder.get_gbt)
+        old = (builder.CFG, builder.RAW, builder.STATE, builder.TEMPLATES, builder.get_gbt, builder.check_current_template)
         try:
             with tempfile.TemporaryDirectory() as d:
                 base = Path(d)
@@ -39,14 +39,9 @@ class FeeTests(unittest.TestCase):
                 builder.RAW = base / "raw"
                 builder.STATE = base / "state"
                 builder.TEMPLATES = base / "templates"
-                builder.get_gbt = lambda: {
-                    "height": 16888, "version": 0x20000100,
-                    "previousblockhash": "11" * 32,
-                    "bits": "207fffff", "target": "7f" + "ff" * 31,
-                    "curtime": 1730000000, "coinbasevalue": 2_500_000_000,
-                    "transactions": [], "coinbaseaux": {},
-                    "default_witness_commitment": "6a24aa21a9ed" + "22" * 32
-                }
+                from test_bridge_validation import fake_gbt
+                builder.get_gbt = fake_gbt
+                builder.check_current_template = lambda g:None
                 state = builder.build()
                 t = __import__("json").loads(Path(state["template"]).read_text())
                 submitter.validate_child_fee(t)
@@ -72,7 +67,7 @@ class FeeTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     submitter.validate_child_fee(t)
         finally:
-            builder.CFG, builder.RAW, builder.STATE, builder.TEMPLATES, builder.get_gbt = old
+            builder.CFG, builder.RAW, builder.STATE, builder.TEMPLATES, builder.get_gbt, builder.check_current_template = old
 
 if __name__ == "__main__":
     unittest.main()

@@ -3,115 +3,37 @@
 import argparse
 import json
 import os
-import subprocess
 import time
+import tempfile
 from pathlib import Path
 
 BASE = Path("/opt/vargamesh-auxpow-bridge")
-
-CLI = "vargamesh-cli"
-CONF = "/etc/vargamesh/vargamesh.conf"
-DATADIR = "/var/lib/vargamesh"
 
 RAW = BASE / "data/vmesh/raw"
 STATE = BASE / "data/vmesh/state"
 LATEST = STATE / "raw-latest.json"
 
-EXPECTED_CHAIN_ID = 22093
-EXPECTED_CHILD_NONCE = 22093
-EXPECTED_SUBMIT = "submitblock"
-
-
-def cli(*args):
-    cmd = [
-        CLI,
-        f"-conf={CONF}",
-        f"-datadir={DATADIR}",
-        *args,
-    ]
-
-    p = subprocess.run(
-        cmd,
-        text=True,
-        capture_output=True,
-        timeout=30,
-    )
-
-    if p.returncode != 0:
-        raise RuntimeError(
-            "VMESH RPC failed: " +
-            (p.stderr.strip() or p.stdout.strip())
-        )
-
-    return p.stdout.strip()
-
-
 def get_template():
-    raw = cli(
-        "getblocktemplate",
-        '{"rules":["segwit"]}'
-    )
-
-    gbt = json.loads(raw)
-
-    required = [
-        "height",
-        "version",
-        "previousblockhash",
-        "bits",
-        "target",
-        "curtime",
-        "coinbasevalue",
-        "transactions",
-        "auxpow",
-        "auxpow_chainid",
-        "auxpow_childnonce",
-        "auxpow_submit",
-    ]
-
-    missing = [x for x in required if x not in gbt]
-
-    if missing:
-        raise RuntimeError(
-            "GBT missing fields: " + ", ".join(missing)
-        )
-
-    if gbt["auxpow"] is not True:
-        raise RuntimeError("VMESH template is not AuxPoW")
-
-    if int(gbt["auxpow_chainid"]) != EXPECTED_CHAIN_ID:
-        raise RuntimeError(
-            f"Unexpected chain ID: {gbt['auxpow_chainid']}"
-        )
-
-    if int(gbt["auxpow_childnonce"]) != EXPECTED_CHILD_NONCE:
-        raise RuntimeError(
-            f"Unexpected child nonce: {gbt['auxpow_childnonce']}"
-        )
-
-    if gbt["auxpow_submit"] != EXPECTED_SUBMIT:
-        raise RuntimeError(
-            f"Unexpected submit method: {gbt['auxpow_submit']}"
-        )
-
-    return gbt
+    # Raw diagnostic snapshot uses the same native identity and validation
+    # as the production child builder, not a second RPC configuration.
+    from vmesh_template_builder import get_gbt
+    return get_gbt()
 
 
 def atomic_json(path, obj):
     path.parent.mkdir(parents=True, exist_ok=True)
 
-    tmp = path.with_name(path.name + ".tmp")
-
-    tmp.write_text(
-        json.dumps(
-            obj,
-            sort_keys=True,
-            indent=2
-        ) + "\n"
-    )
-
-    os.chmod(tmp, 0o640)
-    os.replace(tmp, path)
+    fd, tmp = tempfile.mkstemp(prefix=path.name + ".", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(obj, f, sort_keys=True, indent=2, allow_nan=False)
+            f.write("\n")
+            f.flush(); os.fsync(f.fileno())
+        os.chmod(tmp, 0o640)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
 
 
 def snapshot():
@@ -133,8 +55,8 @@ def snapshot():
     state = {
         "format": 1,
         "service": "VargaMesh MergePool Coordinator",
-        "pool_mode": "shared-pplns",
-        "public_host": "mergedmining.vargacoin.com",
+        "pool_mode": "operator-configured",
+        "public_host": None,
 
         "updated": now,
 
@@ -156,7 +78,7 @@ def snapshot():
 
         "status": "raw-template-ready",
         "child_template_finalized": False,
-        "reason": "VMESH payout script not configured yet",
+        "reason": "Diagnostic raw template; use the child builder for payout and commitment."
     }
 
     atomic_json(LATEST, state)

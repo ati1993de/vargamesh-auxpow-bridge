@@ -1,19 +1,27 @@
-name: VMESH fixed fee policy tests
+name: VMESH AuxPoW bridge regression
 
 on:
   push:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   verify:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: VMESH 1% output, tamper and serialization tests
+      - name: Verify repository checksums
+        run: sha256sum -c SHA256SUMS
+      - name: Bridge fee, wire proof, target and response tests
         run: python -m unittest discover -s tests -v
-      - name: Compile Python tools
-        run: python -m py_compile coordinator/vmesh_template_builder.py submitter/vmesh-submit
+      - name: Compile Python tools and check shell syntax
+        run: |
+          python -m py_compile bridge_validation.py coordinator/vmesh_coordinator.py coordinator/vmesh_template_builder.py submitter/vmesh-submit tests/*.py
+          sh -n coordinator/run-production-loop
